@@ -1,21 +1,13 @@
 # Installation
 
-## Self-hosted PR-Agent
-If you choose to host you own PR-Agent, you first need to acquire two tokens:
-
-1. An OpenAI key from [here](https://platform.openai.com/api-keys), with access to GPT-4 (or a key for [other models](../usage-guide/additional_configurations.md/#changing-a-model), if you prefer).
-2. A GitHub\GitLab\BitBucket personal access token (classic), with the repo scope. [GitHub from [here](https://github.com/settings/tokens)]
-
-There are several ways to use self-hosted PR-Agent:
+There are several ways to use PR-Agent:
 
 - [Locally](./locally.md)
-- [GitHub](./github.md)
-- [GitLab](./gitlab.md)
-- [BitBucket](./bitbucket.md)
-- [Azure DevOps](./azure.md)
+- [GitHub integration](./github.md)
+- [GitLab integration](./gitlab.md)
+- [BitBucket integration](./bitbucket.md)
+- [Azure DevOps integration](./azure.md)
+- [Gitea integration](./gitea.md)
 
-## PR-Agent Pro 💎
-PR-Agent Pro, an app hosted by CodiumAI for GitHub\GitLab\BitBucket, is also available. 
-<br>
-With PR-Agent Pro, installation is as simple as signing up and adding the PR-Agent app to your relevant repo. 
-See [here](./pr_agent_pro.md) for more details.
+!!! note "Docker Hub namespace migration"
+    Releases **`0.34.2` and later** are published under [`pragent/pr-agent`](https://hub.docker.com/r/pragent/pr-agent). Older releases (up to and including `v0.31`) remain at the legacy [`codiumai/pr-agent`](https://hub.docker.com/r/codiumai/pr-agent) namespace as a frozen archive — no new images are pushed there. The examples on this site reference the new namespace; if you are pinning to a release before `0.34.2`, swap `pragent/pr-agent` for `codiumai/pr-agent` in your `image:` / `docker pull` / `uses: docker://` references.

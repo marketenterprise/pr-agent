@@ -17,12 +17,13 @@ MODEL = "text-embedding-ada-002"
 
 class PRSimilarIssue:
     def __init__(self, issue_url: str, ai_handler, args: list = None):
-        if get_settings().config.git_provider != "github":
-            raise Exception("Only github is supported for similar issue tool")
+        self.issue_url = issue_url
+        self.supported = get_settings().config.git_provider == "github"
+        if not self.supported:
+            return
 
         self.cli_mode = get_settings().CONFIG.CLI_MODE
         self.max_issues_to_scan = get_settings().pr_similar_issue.max_issues_to_scan
-        self.issue_url = issue_url
         self.git_provider = get_git_provider()()
         repo_name, issue_number = self.git_provider._parse_issue_url(issue_url.split('=')[-1])
         self.git_provider.repo = repo_name
@@ -34,9 +35,9 @@ class PRSimilarIssue:
 
         if get_settings().pr_similar_issue.vectordb == "pinecone":
             try:
+                import pandas as pd
                 import pinecone
                 from pinecone_datasets import Dataset, DatasetMetadata
-                import pandas as pd
             except:
                 raise Exception("Please install 'pinecone' and 'pinecone_datasets' to use pinecone as vectordb")
             # assuming pinecone api key and environment are set in secrets file
@@ -108,10 +109,10 @@ class PRSimilarIssue:
                     self._update_index_with_issues(issues_to_update, repo_name_for_index, upsert=True)
                 else:
                     get_logger().info('No new issues to update')
-        
+
         elif get_settings().pr_similar_issue.vectordb == "lancedb":
             try:
-                import lancedb # import lancedb only if needed
+                import lancedb  # import lancedb only if needed
             except:
                 raise Exception("Please install lancedb to use lancedb as vectordb")
             self.db = lancedb.connect(get_settings().lancedb.uri)
@@ -173,9 +174,104 @@ class PRSimilarIssue:
                     self._update_table_with_issues(issues_to_update, repo_name_for_index, ingest=True)
                 else:
                     get_logger().info('No new issues to update')
-        
+
+        elif get_settings().pr_similar_issue.vectordb == "qdrant":
+            try:
+                import qdrant_client
+                from qdrant_client.models import (Distance, FieldCondition,
+                                                  Filter, MatchValue,
+                                                  PointStruct, VectorParams)
+            except Exception:
+                raise Exception("Please install qdrant-client to use qdrant as vectordb")
+
+            api_key = None
+            url = None
+            try:
+                api_key = get_settings().qdrant.api_key
+                url = get_settings().qdrant.url
+            except Exception:
+                if not self.cli_mode:
+                    repo_name, original_issue_number = self.git_provider._parse_issue_url(self.issue_url.split('=')[-1])
+                    issue_main = self.git_provider.repo_obj.get_issue(original_issue_number)
+                    issue_main.create_comment("Please set qdrant url and api key in secrets file")
+                raise Exception("Please set qdrant url and api key in secrets file")
+
+            self.qdrant = qdrant_client.QdrantClient(url=url, api_key=api_key)
+
+            run_from_scratch = False
+            ingest = True
+
+            if not self.qdrant.collection_exists(collection_name=self.index_name):
+                run_from_scratch = True
+                ingest = False
+                self.qdrant.create_collection(
+                    collection_name=self.index_name,
+                    vectors_config=VectorParams(size=1536, distance=Distance.COSINE),
+                )
+            else:
+                if get_settings().pr_similar_issue.force_update_dataset:
+                    ingest = True
+                else:
+                    response = self.qdrant.count(
+                        collection_name=self.index_name,
+                        count_filter=Filter(must=[
+                            FieldCondition(key="metadata.repo", match=MatchValue(value=repo_name_for_index)),
+                            FieldCondition(key="id", match=MatchValue(value=f"example_issue_{repo_name_for_index}")),
+                        ]),
+                    )
+                    ingest = True if response.count == 0 else False
+
+            if run_from_scratch or ingest:
+                get_logger().info('Indexing the entire repo...')
+                get_logger().info('Getting issues...')
+                issues = list(repo_obj.get_issues(state='all'))
+                get_logger().info('Done')
+                self._update_qdrant_with_issues(issues, repo_name_for_index, ingest=ingest)
+            else:
+                issues_to_update = []
+                issues_paginated_list = repo_obj.get_issues(state='all')
+                counter = 1
+                for issue in issues_paginated_list:
+                    if issue.pull_request:
+                        continue
+                    issue_str, comments, number = self._process_issue(issue)
+                    issue_key = f"issue_{number}"
+                    point_id = issue_key + "." + "issue"
+                    response = self.qdrant.count(
+                        collection_name=self.index_name,
+                        count_filter=Filter(must=[
+                            FieldCondition(key="id", match=MatchValue(value=point_id)),
+                            FieldCondition(key="metadata.repo", match=MatchValue(value=repo_name_for_index)),
+                        ]),
+                    )
+                    if response.count == 0:
+                        counter += 1
+                        issues_to_update.append(issue)
+                    else:
+                        break
+
+                if issues_to_update:
+                    get_logger().info(f'Updating index with {counter} new issues...')
+                    self._update_qdrant_with_issues(issues_to_update, repo_name_for_index, ingest=True)
+                else:
+                    get_logger().info('No new issues to update')
+
 
     async def run(self):
+        if not self.supported:
+            message = "The /similar_issue tool is currently supported only for GitHub."
+            if get_settings().config.publish_output:
+                try:
+                    from pr_agent.git_providers import get_git_provider_with_context
+
+                    provider = get_git_provider_with_context(self.issue_url)
+                    provider.publish_comment(message)
+                except Exception as e:
+                    get_logger().warning(
+                        "Failed to publish /similar_issue unsupported message",
+                        artifact={"error": str(e)},
+                    )
+            return ""
         get_logger().info('Getting issue...')
         repo_name, original_issue_number = self.git_provider._parse_issue_url(self.issue_url.split('=')[-1])
         issue_main = self.git_provider.repo_obj.get_issue(original_issue_number)
@@ -190,14 +286,14 @@ class PRSimilarIssue:
         relevant_issues_number_list = []
         relevant_comment_number_list = []
         score_list = []
-        
+
         if get_settings().pr_similar_issue.vectordb == "pinecone":
             pinecone_index = pinecone.Index(index_name=self.index_name)
             res = pinecone_index.query(embeds[0],
                                     top_k=5,
                                     filter={"repo": self.repo_name_for_index},
                                     include_metadata=True).to_dict()
-        
+
             for r in res['matches']:
                 # skip example issue
                 if 'example_issue_' in r["id"]:
@@ -222,12 +318,12 @@ class PRSimilarIssue:
 
         elif get_settings().pr_similar_issue.vectordb == "lancedb":
             res = self.table.search(embeds[0]).where(f"metadata.repo='{self.repo_name_for_index}'", prefilter=True).to_list()
-            
+
             for r in res:
                 # skip example issue
                 if 'example_issue_' in r["id"]:
                     continue
-                
+
                 try:
                     issue_number = int(r["id"].split('.')[0].split('_')[-1])
                 except:
@@ -238,14 +334,44 @@ class PRSimilarIssue:
                     continue
                 if issue_number not in relevant_issues_number_list:
                     relevant_issues_number_list.append(issue_number)
-                
+
                 if 'comment' in r["id"]:
                     relevant_comment_number_list.append(int(r["id"].split('.')[1].split('_')[-1]))
                 else:
                     relevant_comment_number_list.append(-1)
                 score_list.append(str("{:.2f}".format(1-r['_distance'])))
             get_logger().info('Done')
-        
+
+        elif get_settings().pr_similar_issue.vectordb == "qdrant":
+            from qdrant_client.models import FieldCondition, Filter, MatchValue
+            res = self.qdrant.search(
+                collection_name=self.index_name,
+                query_vector=embeds[0],
+                limit=5,
+                query_filter=Filter(must=[FieldCondition(key="metadata.repo", match=MatchValue(value=self.repo_name_for_index))]),
+                with_payload=True,
+            )
+
+            for r in res:
+                rid = r.payload.get("id", "")
+                if 'example_issue_' in rid:
+                    continue
+                try:
+                    issue_number = int(rid.split('.')[0].split('_')[-1])
+                except Exception:
+                    get_logger().debug(f"Failed to parse issue number from {rid}")
+                    continue
+                if original_issue_number == issue_number:
+                    continue
+                if issue_number not in relevant_issues_number_list:
+                    relevant_issues_number_list.append(issue_number)
+                if 'comment' in rid:
+                    relevant_comment_number_list.append(int(rid.split('.')[1].split('_')[-1]))
+                else:
+                    relevant_comment_number_list.append(-1)
+                score_list.append(str("{:.2f}".format(r.score)))
+            get_logger().info('Done')
+
         get_logger().info('Publishing response...')
         similar_issues_str = "### Similar Issues\n___\n\n"
 
@@ -327,7 +453,7 @@ class PRSimilarIssue:
                                                   level=IssueLevel.COMMENT)
                             )
                             corpus.append(comment_record)
-        df = pd.DataFrame(corpus.dict()["documents"])
+        df = pd.DataFrame(corpus.model_dump()["documents"])
         get_logger().info('Done')
 
         get_logger().info('Embedding...')
@@ -423,7 +549,7 @@ class PRSimilarIssue:
                                                     level=IssueLevel.COMMENT)
                             )
                             corpus.append(comment_record)
-        df = pd.DataFrame(corpus.dict()["documents"])
+        df = pd.DataFrame(corpus.model_dump()["documents"])
         get_logger().info('Done')
 
         get_logger().info('Embedding...')
@@ -447,14 +573,109 @@ class PRSimilarIssue:
         if not ingest:
             get_logger().info('Creating table from scratch...')
             self.table = self.db.create_table(self.index_name, data=df, mode="overwrite")
-            time.sleep(15)  
+            time.sleep(15)
         else:
             get_logger().info('Ingesting in Table...')
             if self.index_name not in self.db.table_names():
                 self.table.add(df)
             else:
                 get_logger().info(f"Table {self.index_name} doesn't exists!")
-            time.sleep(5)  
+            time.sleep(5)
+        get_logger().info('Done')
+
+
+    def _update_qdrant_with_issues(self, issues_list, repo_name_for_index, ingest=False):
+        try:
+            import uuid
+
+            import pandas as pd
+            from qdrant_client.models import PointStruct
+        except Exception:
+            raise
+
+        get_logger().info('Processing issues...')
+        corpus = Corpus()
+        example_issue_record = Record(
+            id=f"example_issue_{repo_name_for_index}",
+            text="example_issue",
+            metadata=Metadata(repo=repo_name_for_index)
+        )
+        corpus.append(example_issue_record)
+
+        counter = 0
+        for issue in issues_list:
+            if issue.pull_request:
+                continue
+
+            counter += 1
+            if counter % 100 == 0:
+                get_logger().info(f"Scanned {counter} issues")
+            if counter >= self.max_issues_to_scan:
+                get_logger().info(f"Scanned {self.max_issues_to_scan} issues, stopping")
+                break
+
+            issue_str, comments, number = self._process_issue(issue)
+            issue_key = f"issue_{number}"
+            username = issue.user.login
+            created_at = str(issue.created_at)
+            if len(issue_str) < 8000 or \
+                    self.token_handler.count_tokens(issue_str) < get_max_tokens(MODEL):
+                issue_record = Record(
+                    id=issue_key + "." + "issue",
+                    text=issue_str,
+                    metadata=Metadata(repo=repo_name_for_index,
+                                      username=username,
+                                      created_at=created_at,
+                                      level=IssueLevel.ISSUE)
+                )
+                corpus.append(issue_record)
+                if comments:
+                    for j, comment in enumerate(comments):
+                        comment_body = comment.body
+                        num_words_comment = len(comment_body.split())
+                        if num_words_comment < 10 or not isinstance(comment_body, str):
+                            continue
+
+                        if len(comment_body) < 8000 or \
+                                self.token_handler.count_tokens(comment_body) < MAX_TOKENS[MODEL]:
+                            comment_record = Record(
+                                id=issue_key + ".comment_" + str(j + 1),
+                                text=comment_body,
+                                metadata=Metadata(repo=repo_name_for_index,
+                                                  username=username,
+                                                  created_at=created_at,
+                                                  level=IssueLevel.COMMENT)
+                            )
+                            corpus.append(comment_record)
+
+        df = pd.DataFrame(corpus.model_dump()["documents"])
+        get_logger().info('Done')
+
+        get_logger().info('Embedding...')
+        openai.api_key = get_settings().openai.key
+        list_to_encode = list(df["text"].values)
+        try:
+            res = openai.Embedding.create(input=list_to_encode, engine=MODEL)
+            embeds = [record['embedding'] for record in res['data']]
+        except Exception:
+            embeds = []
+            get_logger().error('Failed to embed entire list, embedding one by one...')
+            for i, text in enumerate(list_to_encode):
+                try:
+                    res = openai.Embedding.create(input=[text], engine=MODEL)
+                    embeds.append(res['data'][0]['embedding'])
+                except Exception:
+                    embeds.append([0] * 1536)
+        df["vector"] = embeds
+        get_logger().info('Done')
+
+        get_logger().info('Upserting into Qdrant...')
+        points = []
+        for row in df.to_dict(orient="records"):
+            points.append(
+                PointStruct(id=uuid.uuid5(uuid.NAMESPACE_DNS, row["id"]).hex, vector=row["vector"], payload={"id": row["id"], "text": row["text"], "metadata": row["metadata"]})
+            )
+        self.qdrant.upsert(collection_name=self.index_name, points=points)
         get_logger().info('Done')
 
 

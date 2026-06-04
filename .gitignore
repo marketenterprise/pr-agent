@@ -1,6 +1,8 @@
 .idea/
 .lsp/
 .vscode/
+.env
+.venv/
 venv/
 pr_agent/settings/.secrets.toml
 __pycache__
@@ -9,3 +11,6 @@ dist/
 build/
 .DS_Store
 docs/.cache/
+.qodo
+poetry.lock
+.log
